@@ -249,6 +249,18 @@
 				<Name>whisperLanguage</Name>
 				<Value>en</Value>
 			</Property>
+			<!-- Stop emitting a segment after the same text has been seen N consecutive updates.
+			     Lower = more responsive to corrections, higher = fewer flicker updates. -->
+			<Property>
+				<Name>whisperSameOutputThreshold</Name>
+				<Value>3</Value>
+				<Type>Integer</Type>
+			</Property>
+			<!-- Suppress segments whose no-speech probability exceeds this threshold (0.0 - 1.0). -->
+			<Property>
+				<Name>whisperNoSpeechThresh</Name>
+				<Value>0.45</Value>
+			</Property>
 			<Property>
 				<Name>captionHandlerDebug</Name>
 				<Value>true</Value>

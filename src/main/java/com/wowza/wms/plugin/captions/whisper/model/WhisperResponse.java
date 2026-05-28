@@ -7,6 +7,8 @@ package com.wowza.wms.plugin.captions.whisper.model;
 
 import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
 import com.fasterxml.jackson.annotation.JsonProperty;
+import com.wowza.wms.logging.WMSLogger;
+import com.wowza.wms.logging.WMSLoggerFactory;
 
 import java.util.List;
 
@@ -65,6 +67,8 @@ public class WhisperResponse
     @JsonIgnoreProperties(ignoreUnknown = true)
     public static class Segment
     {
+        private static final WMSLogger LOGGER = WMSLoggerFactory.getLogger(Segment.class);
+
         // WhisperLive emits start/end as strings (e.g. "0.000") via "{:.3f}".format(...) in backend/base.py
         @JsonProperty
         private String start;
@@ -85,14 +89,26 @@ public class WhisperResponse
 
         public float getStartSeconds()
         {
-            try { return start == null ? 0f : Float.parseFloat(start); }
-            catch (NumberFormatException e) { return 0f; }
+            if (start == null)
+                return 0f;
+            try { return Float.parseFloat(start); }
+            catch (NumberFormatException e)
+            {
+                LOGGER.warn("WhisperResponse.Segment: unparseable start='" + start + "', defaulting to 0");
+                return 0f;
+            }
         }
 
         public float getEndSeconds()
         {
-            try { return end == null ? 0f : Float.parseFloat(end); }
-            catch (NumberFormatException e) { return 0f; }
+            if (end == null)
+                return 0f;
+            try { return Float.parseFloat(end); }
+            catch (NumberFormatException e)
+            {
+                LOGGER.warn("WhisperResponse.Segment: unparseable end='" + end + "', defaulting to 0");
+                return 0f;
+            }
         }
 
         @Override

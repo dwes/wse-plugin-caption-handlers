@@ -2,6 +2,8 @@
 **/build/
 !src/**/build/
 wse-lib/*
+.idea/*
+CLAUDE.md
 # Ignore Gradle GUI config
 gradle-app.setting
 

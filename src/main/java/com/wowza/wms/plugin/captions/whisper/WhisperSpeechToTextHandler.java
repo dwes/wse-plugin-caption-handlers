@@ -52,18 +52,27 @@ public class WhisperSpeechToTextHandler implements SpeechHandler
     private static final Class<WhisperSpeechToTextHandler> CLASS = WhisperSpeechToTextHandler.class;
     private static final String CLASS_NAME = CLASS.getSimpleName();
 
-    public static final String PROP_WHISPER_SOCKET_PORT = "whisperSocketHost";
+    public static final String PROP_WHISPER_SOCKET_PORT = "whisperSocketPort";
     public static final String PROP_WHISPER_SOCKET_HOST = "whisperSocketHost";
     public static final String PROP_WHISPER_MODEL = "whisperModel";
     public static final String PROP_WHISPER_USE_VAD = "whisperUseVad";
     public static final String PROP_WHISPER_LANGUAGE = "whisperLanguage";
     public static final String PROP_WHISPER_TASK = "whisperTask";
     public static final String PROP_WHISPER_SEND_LAST_N = "whisperSendLastNSegments";
+    public static final String PROP_WHISPER_SAME_OUTPUT_THRESHOLD = "whisperSameOutputThreshold";
+    public static final String PROP_WHISPER_NO_SPEECH_THRESH = "whisperNoSpeechThresh";
 
     private static final String DEFAULT_MODEL = "small.en";
     private static final boolean DEFAULT_USE_VAD = true;
     private static final String DEFAULT_TASK = "transcribe";
     private static final int DEFAULT_SEND_LAST_N = 10;
+    private static final int DEFAULT_SAME_OUTPUT_THRESHOLD = 3;
+    private static final double DEFAULT_NO_SPEECH_THRESH = 0.45;
+
+    // Frames are held (not dropped) while we wait for SERVER_READY so the first words of a
+    // stream survive cold model loads. setConnectionLostTimeout caps how long this can grow.
+    private static final int AUDIO_BUFFER_WARN_THRESHOLD = 500;
+    private static final long PRE_READY_POLL_MS = 100;
 
     private final LinkedBlockingQueue<ByteBuffer> audioBuffer = new LinkedBlockingQueue<>();
     private final Map<String, LinkedList<CaptionLine>> captionLines = new ConcurrentHashMap<>();
@@ -80,6 +89,8 @@ public class WhisperSpeechToTextHandler implements SpeechHandler
     private final boolean useVad;
     private final String task;
     private final int sendLastNSegments;
+    private final int sameOutputThreshold;
+    private final double noSpeechThresh;
 
     private final Map<String, String> languageMap;
     private final boolean debugLog;
@@ -97,6 +108,7 @@ public class WhisperSpeechToTextHandler implements SpeechHandler
     private volatile boolean outputRunning = false;
     private volatile float lastEmittedEndSec = -1f;
     private volatile long firstAudioMs = 0;
+    private volatile boolean preReadyWarnLogged = false;
 
     private int retryCount = 0;
 
@@ -128,8 +140,18 @@ public class WhisperSpeechToTextHandler implements SpeechHandler
         this.useVad = props.getPropertyBoolean(PROP_WHISPER_USE_VAD, DEFAULT_USE_VAD);
         this.task = props.getPropertyStr(PROP_WHISPER_TASK, DEFAULT_TASK);
         this.sendLastNSegments = props.getPropertyInt(PROP_WHISPER_SEND_LAST_N, DEFAULT_SEND_LAST_N);
+        this.sameOutputThreshold = props.getPropertyInt(PROP_WHISPER_SAME_OUTPUT_THRESHOLD, DEFAULT_SAME_OUTPUT_THRESHOLD);
+        this.noSpeechThresh = parseDoubleProp(props.getPropertyStr(PROP_WHISPER_NO_SPEECH_THRESH), DEFAULT_NO_SPEECH_THRESH);
 
         connect();
+    }
+
+    private static double parseDoubleProp(String value, double fallback)
+    {
+        if (value == null || value.isBlank())
+            return fallback;
+        try { return Double.parseDouble(value.trim()); }
+        catch (NumberFormatException e) { return fallback; }
     }
 
     private void connect()
@@ -189,9 +211,9 @@ public class WhisperSpeechToTextHandler implements SpeechHandler
             handshake.put("model", model);
             handshake.put("use_vad", useVad);
             handshake.put("send_last_n_segments", sendLastNSegments);
-            handshake.put("no_speech_thresh", 0.45);
+            handshake.put("no_speech_thresh", noSpeechThresh);
             handshake.put("clip_audio", false);
-            handshake.put("same_output_threshold", 3);
+            handshake.put("same_output_threshold", sameOutputThreshold);
             handshake.put("enable_translation", false);
             handshake.put("target_language", null);
             handshake.put("hotwords", null);
@@ -245,6 +267,7 @@ public class WhisperSpeechToTextHandler implements SpeechHandler
                     logger.error(CLASS_NAME + ".reconnect: failed after " + maxRetries + " attempts", e);
                     return;
                 }
+                addExponentialDelayWithJitter();
             }
         }
     }
@@ -261,20 +284,30 @@ public class WhisperSpeechToTextHandler implements SpeechHandler
                     outputRunning = true;
                     appInstance.getVHost().getThreadPool().execute(this::processPendingCaptions);
                 }
-                ByteBuffer frame = audioBuffer.poll(100, TimeUnit.MILLISECONDS);
-                if (frame == null)
-                    continue;
-                if (wsClient != null && wsClient.isOpen() && serverReady)
-                {
-                    wsClient.send(int16ToFloat32LE(frame));
-                }
-                else if (wsClient == null || wsClient.isClosed())
+                if (wsClient == null || wsClient.isClosed())
                 {
                     logger.warn(CLASS_NAME + ".run[" + uid + "]: socket not open, reconnecting");
                     reconnect();
+                    continue;
                 }
-                // else: still waiting for SERVER_READY — drop this frame rather than
-                // queue stale audio behind a slow model load.
+                if (!serverReady)
+                {
+                    // Hold frames in the buffer until handshake completes so cold-start speech
+                    // isn't lost. setConnectionLostTimeout(30) bounds the worst case here.
+                    int pending = audioBuffer.size();
+                    if (!preReadyWarnLogged && pending >= AUDIO_BUFFER_WARN_THRESHOLD)
+                    {
+                        logger.warn(CLASS_NAME + ".run[" + uid + "]: " + pending
+                                + " audio frames buffered awaiting SERVER_READY");
+                        preReadyWarnLogged = true;
+                    }
+                    Thread.sleep(PRE_READY_POLL_MS);
+                    continue;
+                }
+                ByteBuffer frame = audioBuffer.poll(100, TimeUnit.MILLISECONDS);
+                if (frame == null)
+                    continue;
+                wsClient.send(int16ToFloat32LE(frame));
             }
             catch (InterruptedException ie)
             {
@@ -323,7 +356,9 @@ public class WhisperSpeechToTextHandler implements SpeechHandler
             if ("SERVER_READY".equals(response.getMessage()))
             {
                 serverReady = true;
-                logger.info(CLASS_NAME + ".handleServerMessage[" + uid + "]: SERVER_READY YEE-HA backend=" + response.getBackend());
+                preReadyWarnLogged = false;
+                logger.info(CLASS_NAME + ".handleServerMessage[" + uid + "]: SERVER_READY backend=" + response.getBackend()
+                        + " buffered=" + audioBuffer.size() + " frames");
                 return;
             }
             if ("DISCONNECT".equals(response.getMessage()))
