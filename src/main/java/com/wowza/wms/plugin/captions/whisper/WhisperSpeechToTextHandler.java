@@ -5,9 +5,6 @@
 
 package com.wowza.wms.plugin.captions.whisper;
 
-import com.fasterxml.jackson.core.JsonFactory;
-import com.fasterxml.jackson.core.JsonParser;
-import com.fasterxml.jackson.core.JsonToken;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.wowza.wms.plugin.captions.audio.SpeechHandler;
 import com.wowza.wms.plugin.captions.caption.Caption;
@@ -22,11 +19,12 @@ import com.wowza.wms.plugin.captions.whisper.model.*;
 import com.wowza.wms.timedtext.model.ITimedTextConstants;
 import com.wowza.wms.transcoder.model.TranscoderNativeAudioFrame;
 
-import java.io.IOException;
-import java.io.InputStream;
-import java.net.Socket;
-import java.net.SocketException;
+import org.java_websocket.client.WebSocketClient;
+import org.java_websocket.handshake.ServerHandshake;
+
+import java.net.URI;
 import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.*;
@@ -37,32 +35,66 @@ import static com.wowza.wms.plugin.captions.ModuleAzureSpeechToTextCaptions.PROP
 import static com.wowza.wms.plugin.captions.ModuleCaptionsBase.*;
 import static com.wowza.wms.plugin.captions.stream.DelayedStream.DEFAULT_START_DELAY;
 
+/**
+ * Talks to a Collabora WhisperLive server over WebSocket.
+ *
+ * Protocol summary (see whisper_live/client.py + whisper_live/backend/base.py):
+ *   - On connect, send a JSON text frame with config (uid, language, model, use_vad, ...).
+ *   - Server replies {message: "SERVER_READY", backend: ...} when the model is loaded.
+ *   - Send audio as binary frames containing little-endian float32 PCM at 16 kHz mono.
+ *   - Server pushes JSON frames: language detection, then {segments: [{start,end,text,completed},...]}.
+ *
+ * Only `completed: true` segments are forwarded — WhisperLive re-sends the trailing N segments
+ * on every update, so we dedupe by monotonically-increasing end time.
+ */
 public class WhisperSpeechToTextHandler implements SpeechHandler
 {
     private static final Class<WhisperSpeechToTextHandler> CLASS = WhisperSpeechToTextHandler.class;
     private static final String CLASS_NAME = CLASS.getSimpleName();
+
+    public static final String PROP_WHISPER_MODEL = "whisperModel";
+    public static final String PROP_WHISPER_USE_VAD = "whisperUseVad";
+    public static final String PROP_WHISPER_LANGUAGE = "whisperLanguage";
+    public static final String PROP_WHISPER_TASK = "whisperTask";
+    public static final String PROP_WHISPER_SEND_LAST_N = "whisperSendLastNSegments";
+
+    private static final String DEFAULT_MODEL = "small.en";
+    private static final boolean DEFAULT_USE_VAD = true;
+    private static final String DEFAULT_TASK = "transcribe";
+    private static final int DEFAULT_SEND_LAST_N = 10;
 
     private final LinkedBlockingQueue<ByteBuffer> audioBuffer = new LinkedBlockingQueue<>();
     private final Map<String, LinkedList<CaptionLine>> captionLines = new ConcurrentHashMap<>();
 
     private final WMSLogger logger;
     private final CaptionHandler captionHandler;
-    private Socket socket;
-    private SocketListener socketListener;
+    private final ObjectMapper objectMapper = new ObjectMapper();
+
+    private final String uid = UUID.randomUUID().toString();
+    private final String wsHost;
+    private final int wsPort;
+    private final String configuredLanguage;
+    private final String model;
+    private final boolean useVad;
+    private final String task;
+    private final int sendLastNSegments;
 
     private final Map<String, String> languageMap;
     private final boolean debugLog;
     private final int maxLineLength;
     private final int maxLineCount;
-    private final String socketHost;
-    private final int socketPort;
-
-    private final IApplicationInstance appInstance;
     private final int newLineThreshold;
     private final long delay;
 
+    private final IApplicationInstance appInstance;
+
+    private volatile WebSocketClient wsClient;
+    private volatile boolean serverReady = false;
+    private volatile String detectedLanguage = null;
     private volatile boolean doQuit = false;
     private volatile boolean outputRunning = false;
+    private volatile float lastEmittedEndSec = -1f;
+    private volatile long firstAudioMs = 0;
 
     private int retryCount = 0;
 
@@ -87,60 +119,130 @@ public class WhisperSpeechToTextHandler implements SpeechHandler
                         s -> s,
                         (existing, replacement) -> existing));
 
-        this.socketHost = props.getPropertyStr("whisperSocketHost", "localhost");
-        this.socketPort = props.getPropertyInt("whisperSocketPort", 3000);
+        this.wsHost = props.getPropertyStr("whisperSocketHost", "localhost");
+        this.wsPort = props.getPropertyInt("whisperSocketPort", 9090);
+        this.configuredLanguage = props.getPropertyStr(PROP_WHISPER_LANGUAGE, "");
+        this.model = props.getPropertyStr(PROP_WHISPER_MODEL, DEFAULT_MODEL);
+        this.useVad = props.getPropertyBoolean(PROP_WHISPER_USE_VAD, DEFAULT_USE_VAD);
+        this.task = props.getPropertyStr(PROP_WHISPER_TASK, DEFAULT_TASK);
+        this.sendLastNSegments = props.getPropertyInt(PROP_WHISPER_SEND_LAST_N, DEFAULT_SEND_LAST_N);
+
+        connect();
+    }
+
+    private void connect()
+    {
         try
         {
-            this.socket = new Socket(socketHost, socketPort);
-            this.socketListener = new SocketListener();
-            new Thread(socketListener, CLASS_NAME + ".SocketListener").start();
+            URI uri = new URI("ws://" + wsHost + ":" + wsPort);
+            wsClient = new WebSocketClient(uri)
+            {
+                @Override
+                public void onOpen(ServerHandshake handshake)
+                {
+                    logger.info(CLASS_NAME + ".onOpen[" + uid + "]: handshake=" + handshake.getHttpStatusMessage());
+                    retryCount = 0;
+                    sendHandshake();
+                }
+
+                @Override
+                public void onMessage(String text)
+                {
+                    handleServerMessage(text);
+                }
+
+                @Override
+                public void onClose(int code, String reason, boolean remote)
+                {
+                    logger.info(CLASS_NAME + ".onClose[" + uid + "]: code=" + code + " reason=" + reason + " remote=" + remote);
+                    serverReady = false;
+                    if (!doQuit)
+                        reconnect();
+                }
+
+                @Override
+                public void onError(Exception ex)
+                {
+                    logger.error(CLASS_NAME + ".onError[" + uid + "]: " + ex, ex);
+                }
+            };
+            wsClient.setConnectionLostTimeout(30);
+            wsClient.connect();
         }
-        catch (IOException e)
+        catch (Exception e)
         {
-            socket = null;
-            logger.error(CLASS_NAME + " error creating Whisper socket: " + e, e);
+            wsClient = null;
+            logger.error(CLASS_NAME + " error creating WhisperLive WebSocket: " + e, e);
+        }
+    }
+
+    private void sendHandshake()
+    {
+        try
+        {
+            Map<String, Object> handshake = new LinkedHashMap<>();
+            handshake.put("uid", uid);
+            handshake.put("language", StringUtils.isEmpty(configuredLanguage) ? null : configuredLanguage);
+            handshake.put("task", task);
+            handshake.put("model", model);
+            handshake.put("use_vad", useVad);
+            handshake.put("send_last_n_segments", sendLastNSegments);
+            handshake.put("no_speech_thresh", 0.45);
+            handshake.put("clip_audio", false);
+            handshake.put("same_output_threshold", 3);
+            handshake.put("enable_translation", false);
+            handshake.put("target_language", null);
+            handshake.put("hotwords", null);
+            String json = objectMapper.writeValueAsString(handshake);
+            if (debugLog)
+                logger.info(CLASS_NAME + ".sendHandshake[" + uid + "]: " + json);
+            wsClient.send(json);
+        }
+        catch (Exception e)
+        {
+            logger.error(CLASS_NAME + ".sendHandshake error: " + e, e);
         }
     }
 
     private void addExponentialDelayWithJitter()
     {
-        long jitter = (long) (Math.random() * 1000); // Add up to 1 second of random jitter
+        long jitter = (long) (Math.random() * 1000);
         long baseDelay = 500;
-        long delay = baseDelay * (1L << retryCount) + jitter;
-        try {
-            Thread.sleep(delay);
-        } catch (InterruptedException ie) {
+        long sleep = baseDelay * (1L << Math.min(retryCount, 6)) + jitter;
+        try
+        {
+            Thread.sleep(sleep);
+        }
+        catch (InterruptedException ie)
+        {
             Thread.currentThread().interrupt();
-            throw new RuntimeException(ie);
         }
     }
 
     private void reconnect()
     {
         int maxRetries = 5;
-        while (retryCount < maxRetries)
+        while (!doQuit && retryCount < maxRetries)
         {
             try
             {
-                logger.info(CLASS_NAME + ".Socket.reconnect: Attempting to reconnect...");
-                if (socket != null && !socket.isClosed())
+                logger.info(CLASS_NAME + ".reconnect[" + uid + "]: attempt " + (retryCount + 1));
+                if (wsClient != null)
                 {
-                    socket.close();
+                    try { wsClient.closeBlocking(); } catch (Exception ignored) {}
                 }
-                socket = new Socket(socketHost, socketPort);
-                socketListener = new SocketListener();
-                new Thread(socketListener, CLASS_NAME + ".SocketListener").start();
-                break; // Exit the method if reconnection is successful
+                addExponentialDelayWithJitter();
+                connect();
+                return;
             }
             catch (Exception e)
             {
-                socket = null;
                 retryCount++;
-                if (retryCount >= maxRetries) {
-                    logger.error(CLASS_NAME + ".Socket.reconnect: Failed to reconnect after " + maxRetries + " attempts", e);
-                    break;
+                if (retryCount >= maxRetries)
+                {
+                    logger.error(CLASS_NAME + ".reconnect: failed after " + maxRetries + " attempts", e);
+                    return;
                 }
-                addExponentialDelayWithJitter();
             }
         }
     }
@@ -160,24 +262,176 @@ public class WhisperSpeechToTextHandler implements SpeechHandler
                 ByteBuffer frame = audioBuffer.poll(100, TimeUnit.MILLISECONDS);
                 if (frame == null)
                     continue;
-                if (socket != null && socket.isConnected())
+                if (wsClient != null && wsClient.isOpen() && serverReady)
                 {
-                    socket.getOutputStream().write(frame.array());
-                    socket.getOutputStream().flush();
+                    wsClient.send(int16ToFloat32LE(frame));
                 }
-                else
+                else if (wsClient == null || wsClient.isClosed())
                 {
-                    logger.error(CLASS_NAME + ".run(): Socket is not connected");
+                    logger.warn(CLASS_NAME + ".run[" + uid + "]: socket not open, reconnecting");
                     reconnect();
                 }
+                // else: still waiting for SERVER_READY — drop this frame rather than
+                // queue stale audio behind a slow model load.
+            }
+            catch (InterruptedException ie)
+            {
+                Thread.currentThread().interrupt();
+                break;
             }
             catch (Exception e)
             {
                 if (doQuit)
                     break;
+                logger.error(CLASS_NAME + ".run loop error: " + e, e);
                 reconnect();
-                if (socket == null)
-                    break;
+            }
+        }
+    }
+
+    /** Convert little-endian signed int16 PCM bytes → little-endian float32 PCM bytes ([-1.0, 1.0]). */
+    private static byte[] int16ToFloat32LE(ByteBuffer src)
+    {
+        byte[] in = src.array();
+        int sampleCount = in.length / 2;
+        ByteBuffer out = ByteBuffer.allocate(sampleCount * 4).order(ByteOrder.LITTLE_ENDIAN);
+        ByteBuffer view = ByteBuffer.wrap(in).order(ByteOrder.LITTLE_ENDIAN);
+        for (int i = 0; i < sampleCount; i++)
+        {
+            short s = view.getShort();
+            out.putFloat(s / 32768.0f);
+        }
+        return out.array();
+    }
+
+    private void handleServerMessage(String text)
+    {
+        try
+        {
+            WhisperResponse response = objectMapper.readValue(text, WhisperResponse.class);
+            logger.info(CLASS_NAME + ".handleServerMessage[" + uid + "]: " + response);
+            
+
+            if (response.getUid() != null && !uid.equals(response.getUid()))
+            {
+                logger.warn(CLASS_NAME + ".handleServerMessage: uid mismatch, got " + response.getUid());
+                return;
+            }
+
+            if ("SERVER_READY".equals(response.getMessage()))
+            {
+                serverReady = true;
+                logger.info(CLASS_NAME + ".handleServerMessage[" + uid + "]: SERVER_READY YEE-HA backend=" + response.getBackend());
+                return;
+            }
+            if ("DISCONNECT".equals(response.getMessage()))
+            {
+                logger.info(CLASS_NAME + ".handleServerMessage[" + uid + "]: server requested DISCONNECT");
+                serverReady = false;
+                reconnect();
+                return;
+            }
+            if (response.getStatus() != null)
+            {
+                logger.warn(CLASS_NAME + ".handleServerMessage[" + uid + "]: status=" + response.getStatus() + " message=" + response.getMessage());
+                return;
+            }
+            if (response.getSegments() == null && response.getLanguage() != null)
+            {
+                detectedLanguage = response.getLanguage();
+                logger.info(CLASS_NAME + ".handleServerMessage[" + uid + "]: detected language=" + detectedLanguage + " prob=" + response.getLanguageProb());
+                return;
+            }
+            if (response.getSegments() != null)
+            {
+                String lang = response.getLanguage() != null ? response.getLanguage()
+                        : (detectedLanguage != null ? detectedLanguage : "en");
+                for (WhisperResponse.Segment seg : response.getSegments())
+                {
+                    if (!seg.isCompleted())
+                        continue;
+                    float endSec = seg.getEndSeconds();
+                    if (endSec <= lastEmittedEndSec)
+                        continue;
+                    lastEmittedEndSec = endSec;
+                    long segmentEndMs = (long) (endSec * 1000);
+                    long lagMs = firstAudioMs == 0 ? -1 : (System.currentTimeMillis() - firstAudioMs) - segmentEndMs;
+                    boolean inTime = lagMs >= 0 && lagMs < delay;
+                    logger.info(CLASS_NAME + ".segment[" + uid + "]: '" + seg.getText().trim()
+                            + "' segEnd=" + segmentEndMs + "ms lag=" + lagMs + "ms delay=" + delay
+                            + "ms inTime=" + inTime);
+                    ingestSegment(lang, seg.getText(), seg.getStartSeconds(), endSec);
+                }
+            }
+        }
+        catch (Exception e)
+        {
+            logger.error(CLASS_NAME + ".handleServerMessage parse error on '" + text + "': " + e, e);
+        }
+    }
+
+    private void ingestSegment(String responseLanguage, String text, float startSec, float endSec)
+    {
+        if (StringUtils.isEmpty(text))
+            return;
+
+        String language = languageMap.getOrDefault(responseLanguage, responseLanguage);
+        LinkedList<CaptionLine> lines = captionLines.computeIfAbsent(language, k -> new LinkedList<>());
+        synchronized (lines)
+        {
+            Instant start = CaptionHelper.epochInstantFromMillis((long) (startSec * 1000));
+            Instant end = CaptionHelper.epochInstantFromMillis((long) (endSec * 1000));
+
+            StringBuilder sb = new StringBuilder();
+            CaptionLine line = lines.peekLast();
+            if (line != null && Duration.between(line.getEnd(), start).toMillis() < newLineThreshold)
+            {
+                sb.append(line.getText());
+            }
+            else
+            {
+                line = new CaptionLine(language);
+                line.setStart(start);
+                lines.add(line);
+            }
+
+            List<String> items = Arrays.stream(text.split("\\s+")).filter(s -> !s.isBlank()).toList();
+            if (items.isEmpty())
+                return;
+            float duration = endSec - startSec;
+            float perWordDuration = duration / items.size();
+            for (int i = 0; i < items.size(); i++)
+            {
+                String item = items.get(i);
+                float itemStart = startSec + (i * perWordDuration);
+                float itemEnd = itemStart + perWordDuration;
+                int length = sb.length();
+                if (length > 0)
+                {
+                    if (length + 1 + item.length() > maxLineLength)
+                    {
+                        line.setEnd(end);
+                        line.setText(sb.toString());
+                        sb.setLength(0);
+                        if (debugLog)
+                            logger.info(CLASS_NAME + ".ingestSegment(maxLineLength): " + line);
+                        line = new CaptionLine(language);
+                        line.setStart(CaptionHelper.epochInstantFromMillis((long) (itemStart * 1000)));
+                        lines.add(line);
+                    }
+                    else
+                        sb.append(" ");
+                }
+                sb.append(item);
+                end = CaptionHelper.epochInstantFromMillis((long) (itemEnd * 1000));
+            }
+            String finalText = sb.toString();
+            if (!finalText.isEmpty())
+            {
+                line.setEnd(end);
+                line.setText(finalText);
+                if (debugLog)
+                    logger.info(CLASS_NAME + ".ingestSegment(end): " + line);
             }
         }
     }
@@ -232,134 +486,27 @@ public class WhisperSpeechToTextHandler implements SpeechHandler
     @Override
     public void addAudioFrame(TranscoderNativeAudioFrame frame)
     {
+        if (firstAudioMs == 0)
+            firstAudioMs = System.currentTimeMillis();
         audioBuffer.add(ByteBuffer.wrap(frame.buffer));
     }
 
     @Override
     public void close()
     {
-        logger.info(CLASS_NAME + ".close()");
-        if (socket != null)
+        logger.info(CLASS_NAME + ".close[" + uid + "]");
+        doQuit = true;
+        if (wsClient != null)
         {
             try
             {
-                socket.shutdownOutput();
+                wsClient.close();
             }
-            catch (IOException e)
+            catch (Exception e)
             {
-                logger.error(CLASS_NAME + ".close: Error closing socket: " + e, e);
+                logger.error(CLASS_NAME + ".close error: " + e, e);
             }
         }
-    }
-
-    private void handleWhisperResponse(WhisperResponse response)
-    {
-        if (debugLog)
-            logger.info(CLASS_NAME + ".handleWhisperResponse: response: " + response);
-        String language = languageMap.getOrDefault(response.getLanguage(), response.getLanguage());
-        LinkedList<CaptionLine> lines = captionLines.computeIfAbsent(language, k -> new LinkedList<>());
-        synchronized (lines)
-        {
-            String text = response.getText();
-            if (!StringUtils.isEmpty(text))
-            {
-                Instant start = CaptionHelper.epochInstantFromMillis((long) (response.getStart() * 1000));
-                Instant end = CaptionHelper.epochInstantFromMillis((long) (response.getEnd() * 1000));
-
-                StringBuilder sb = new StringBuilder();
-                CaptionLine line = lines.peekLast();
-                if (line != null && Duration.between(line.getEnd(), start).toMillis() < newLineThreshold)
-                {
-                    sb.append(line.getText());
-                }
-                else
-                {
-                    line = new CaptionLine(language);
-                    line.setStart(start);
-                    lines.add(line);
-                }
-
-                List<String> items = Arrays.stream(text.split("\\s+")).toList();
-                if (debugLog)
-                    logger.info(CLASS_NAME + ".handleCaptionMessage: items: " + items);
-                float duration = response.getEnd() - response.getStart();
-                float perWordDuration = duration / items.size();
-                for (int i = 0; i < items.size(); i++)
-                {
-                    String item = items.get(i);
-                    float itemStart = response.getStart() + (i * perWordDuration);
-                    float itemEnd = itemStart + perWordDuration;
-                    int length = sb.length();
-                    if (length > 0)
-                    {
-                        // check if the text length + preceding space will exceed the max line length. If so, create a new line
-                        if (length + 1 + item.length() > maxLineLength)
-                        {
-                            line.setEnd(end);
-                            line.setText(sb.toString());
-                            sb.setLength(0);
-                            if (debugLog)
-                                logger.info(CLASS_NAME + ".handleCaptionMessage(maxLineLength): start: " + line.getStart() + ", end: " + line.getEnd() + ", text: " + line.getText());
-                            line = new CaptionLine(language);
-                            line.setStart(CaptionHelper.epochInstantFromMillis((long) (itemStart * 1000)));
-                            lines.add(line);
-                        }
-                        else
-                            sb.append(" ");
-                    }
-                    sb.append(item);
-                    end = CaptionHelper.epochInstantFromMillis((long) (itemEnd * 1000));
-                }
-                text = sb.toString();
-                if (!text.isEmpty())
-                {
-                    line.setEnd(end);
-                    line.setText(text);
-                    if (debugLog)
-                        logger.info(CLASS_NAME + ".handleCaptionMessage(end): start: " + line.getStart() + ", end: " + line.getEnd() + ", text: " + line.getText());
-                }
-            }
-        }
-    }
-
-    private class SocketListener implements Runnable
-    {
-        @Override
-        public void run()
-        {
-            try (InputStream inputStream = socket.getInputStream())
-            {
-                parseJsonStream(inputStream);
-                doQuit = true;
-                processPendingCaptions();
-            }
-            catch (SocketException s)
-            {
-                logger.info(CLASS_NAME + ".SocketListener.run: SocketException: " + s);
-            }
-            catch (IOException e)
-            {
-                logger.error(CLASS_NAME + ".SocketListener.run exception: e", e);
-            }
-        }
-
-        private void parseJsonStream(InputStream inputStream) throws IOException
-        {
-            JsonFactory factory = new JsonFactory();
-            ObjectMapper objectMapper = new ObjectMapper();
-            JsonParser parser = factory.createParser(inputStream);
-
-            while (!parser.isClosed())
-            {
-                JsonToken token = parser.nextToken();
-                if (token == JsonToken.START_OBJECT)
-                {
-                    // Deserialize the JSON object into a POJO
-                    WhisperResponse response = objectMapper.readValue(parser, WhisperResponse.class);
-                    handleWhisperResponse(response);
-                }
-            }
-            logger.info(CLASS_NAME + ".parseJsonStream: end");
-        }
+        processPendingCaptions();
     }
 }

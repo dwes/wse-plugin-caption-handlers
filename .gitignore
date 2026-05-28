@@ -1,7 +1,7 @@
 .gradle
 **/build/
 !src/**/build/
-
+wse-lib/*
 # Ignore Gradle GUI config
 gradle-app.setting
 

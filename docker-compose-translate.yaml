@@ -44,8 +44,14 @@ services:
 
     whisper_server:
         hostname: whisper.server
-        image: wowza/whisper_streaming:latest
-        # runtime: nvidia
+        # CPU-only build. Runs on Apple Silicon via Rosetta x86 emulation.
+        # For NVIDIA hosts swap to ghcr.io/collabora/whisperlive-gpu:latest.
+        # NOTE: WhisperLive supports in-server translation via task=translate (target = English).
+        # The libretranslate_server below was wired to the old wowza/whisper_streaming image
+        # and is NOT used by WhisperLive. Kept for future use if you want multi-target
+        # translation downstream of transcription.
+        image: ghcr.io/collabora/whisperlive-cpu:latest
+        platform: linux/amd64
         # deploy:
         #   resources:
         #     reservations:
@@ -53,20 +59,16 @@ services:
         #         - driver: nvidia
         #           capabilities: [gpu]
         #           count: 1
-        environment:
-            - MODEL=tiny.en # tiny.en, base.en, small.en, medium.en, large-v3, large-v3-turbo
-            - LOG_LEVEL=INFO
-            - MIN_CHUNK_SIZE=1
-            - SOURCE_LANGUAGE=en
-            - REPORT_LANGUAGES=en,fr,es,de,ja
-            - TRANSLATE_HOST=libretranslate.server
-            - TRANSLATE_PORT=5000
-            # - USE_GPU=True
-            # - FP16=true            
+        command: >
+            python3 run_server.py
+            --port 9090
+            --backend faster_whisper
+            --max_clients 4
+            --max_connection_time 600
         ports:
-            - 3000:3000
+            - 9090:9090
         volumes:
-            - ./model_cache:/tmp
+            - ./model_cache:/root/.cache/whisper-live
 
     libretranslate_server:
         hostname: libretranslate.server

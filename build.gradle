@@ -33,6 +33,7 @@ configurations {
 
 dependencies {
     plugin 'com.microsoft.cognitiveservices.speech:client-sdk:1.47.0@jar'
+    plugin 'org.java-websocket:Java-WebSocket:1.5.7@jar'
 
     implementation name: 'wms-server'
     implementation name: 'wms-stream-live'

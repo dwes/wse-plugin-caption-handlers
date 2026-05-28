@@ -8,48 +8,98 @@ package com.wowza.wms.plugin.captions.whisper.model;
 import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
 import com.fasterxml.jackson.annotation.JsonProperty;
 
-import java.util.Locale;
+import java.util.List;
 
+/**
+ * Top-level response object emitted by Collabora WhisperLive over WebSocket.
+ * A single message can carry any of:
+ *   - control: {uid, message: "SERVER_READY"|"DISCONNECT", backend}
+ *   - status:  {uid, status: "WARNING"|"ERROR", message}
+ *   - language detection: {uid, language, language_prob}
+ *   - transcription: {uid, segments: [...]} or {uid, translated_segments: [...]}
+ */
 @JsonIgnoreProperties(ignoreUnknown = true)
 public class WhisperResponse
 {
     @JsonProperty
-    private String language = Locale.ENGLISH.getLanguage();
+    private String uid;
     @JsonProperty
-    private String text;
+    private String message;
     @JsonProperty
-    private float start;
+    private String status;
     @JsonProperty
-    private float end;
+    private String backend;
+    @JsonProperty
+    private String language;
+    @JsonProperty("language_prob")
+    private Float languageProb;
+    @JsonProperty
+    private List<Segment> segments;
+    @JsonProperty("translated_segments")
+    private List<Segment> translatedSegments;
 
-    public String getLanguage()
-    {
-        return language;
-    }
-
-    public String getText()
-    {
-        return text;
-    }
-
-    public float getStart()
-    {
-        return start;
-    }
-
-    public float getEnd()
-    {
-        return end;
-    }
+    public String getUid() { return uid; }
+    public String getMessage() { return message; }
+    public String getStatus() { return status; }
+    public String getBackend() { return backend; }
+    public String getLanguage() { return language; }
+    public Float getLanguageProb() { return languageProb; }
+    public List<Segment> getSegments() { return segments; }
+    public List<Segment> getTranslatedSegments() { return translatedSegments; }
 
     @Override
     public String toString()
     {
         return "WhisperResponse{" +
-               "language='" + language + '\'' +
-               ", text='" + text + '\'' +
-               ", start=" + start +
-               ", end=" + end +
-               '}';
+                "uid='" + uid + '\'' +
+                ", message='" + message + '\'' +
+                ", status='" + status + '\'' +
+                ", backend='" + backend + '\'' +
+                ", language='" + language + '\'' +
+                ", languageProb=" + languageProb +
+                ", segments=" + segments +
+                ", translatedSegments=" + translatedSegments +
+                '}';
+    }
+
+    @JsonIgnoreProperties(ignoreUnknown = true)
+    public static class Segment
+    {
+        // WhisperLive emits start/end as strings (e.g. "0.000") via "{:.3f}".format(...) in backend/base.py
+        @JsonProperty
+        private String start;
+        @JsonProperty
+        private String end;
+        @JsonProperty
+        private String text;
+        @JsonProperty
+        private boolean completed;
+        @JsonProperty
+        private String speaker;
+
+        public String getStart() { return start; }
+        public String getEnd() { return end; }
+        public String getText() { return text; }
+        public boolean isCompleted() { return completed; }
+        public String getSpeaker() { return speaker; }
+
+        public float getStartSeconds()
+        {
+            try { return start == null ? 0f : Float.parseFloat(start); }
+            catch (NumberFormatException e) { return 0f; }
+        }
+
+        public float getEndSeconds()
+        {
+            try { return end == null ? 0f : Float.parseFloat(end); }
+            catch (NumberFormatException e) { return 0f; }
+        }
+
+        @Override
+        public String toString()
+        {
+            return "Segment{start=" + start + ", end=" + end + ", completed=" + completed +
+                    ", speaker='" + speaker + '\'' + ", text='" + text + '\'' + '}';
+        }
     }
 }
