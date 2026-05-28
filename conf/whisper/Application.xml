@@ -47,6 +47,26 @@
 			<Properties>
 			</Properties>
 		</Transcoder>
+        <DVR>
+            <!-- As a single server or as an origin, use dvrstreamingpacketizer in LiveStreamPacketizers above -->
+            <!-- Or, in an origin-edge configuration, edges use dvrstreamingrepeater in LiveStreamPacketizers above -->
+            <!-- As an origin, also add dvrchunkstreaming to HTTPStreamers below -->
+            <!-- If this is a dvrstreamingrepeater, define Application/Repeater/OriginURL to point back to the origin -->
+            <!-- To turn on DVR recording set Recorders to dvrrecorder.  This works with dvrstreamingpacketizer  -->
+            <Recorders></Recorders>
+            <!-- As a single server or as an origin, set the Store to dvrfilestorage-->
+            <!-- edges should have this empty -->
+            <Store></Store>
+            <!--  Window Duration is length of live DVR window in seconds.  0 means the window is never trimmed. -->
+            <WindowDuration>0</WindowDuration>
+            <!-- Storage Directory is top level location where dvr is stored.  e.g. c:/temp/dvr -->
+            <StorageDir>${com.wowza.wms.context.VHostConfigHome}/dvr</StorageDir>
+            <!-- valid ArchiveStrategy values are append, version, delete -->
+            <ArchiveStrategy>append</ArchiveStrategy>
+            <!-- Properties for DVR -->
+            <Properties>
+            </Properties>
+        </DVR>
 		<TimedText>
 			<!-- VOD caption providers (separate with commas): vodcaptionprovidermp4_3gpp, vodcaptionproviderttml, vodcaptionproviderwebvtt,  vodcaptionprovidersrt, vodcaptionproviderscc -->
 			<VODTimedTextProviders></VODTimedTextProviders>
@@ -77,6 +97,49 @@
 				<SharedObjectWriteAccess>*</SharedObjectWriteAccess>
 			</Access>
 		</Client>
+        <RTP>
+            <!-- RTP/Authentication/[type]Methods defined in Authentication.xml. Default setup includes; none, basic, digest -->
+            <Authentication>
+                <PublishMethod>none</PublishMethod>
+                <PlayMethod>none</PlayMethod>
+            </Authentication>
+            <!-- RTP/AVSyncMethod. Valid values are: senderreport, systemclock, rtptimecode -->
+            <AVSyncMethod>senderreport</AVSyncMethod>
+            <MaxRTCPWaitTime>12000</MaxRTCPWaitTime>
+            <IdleFrequency>75</IdleFrequency>
+            <RTSPSessionTimeout>90000</RTSPSessionTimeout>
+            <RTSPMaximumPendingWriteBytes>0</RTSPMaximumPendingWriteBytes>
+            <RTSPBindIpAddress></RTSPBindIpAddress>
+            <RTSPConnectionIpAddress>0.0.0.0</RTSPConnectionIpAddress>
+            <RTSPOriginIpAddress>127.0.0.1</RTSPOriginIpAddress>
+            <IncomingDatagramPortRanges>*</IncomingDatagramPortRanges>
+            <!-- Properties defined here will override any properties defined in conf/RTP.xml for any depacketizers loaded by this application -->
+            <Properties>
+            </Properties>
+        </RTP>
+        <WebRTC>
+            <!--  Enable WebRTC publishing to this application -->
+            <EnablePublish>true</EnablePublish>
+            <!-- Enable WebRTC playback from this application -->
+            <EnablePlay>true</EnablePlay>
+            <!--  Enable query of published stream names for this application -->
+            <EnableQuery>true</EnableQuery>
+            <!--  IP address, transport, and port used for WebRTC streaming. -->
+            <!--TCP format: [wowza-streaming-engine-external-ip-address],tcp,[port] -->
+            <!--UDP format: [wowza-streaming-engine-external-ip-address],udp -->
+            <IceCandidateIpAddresses>wse-demo.wowza.com,tcp,1935|127.0.0.1,udp</IceCandidateIpAddresses>
+            <!-- Local IP address of the network card you want to use for WebRTC UDP traffic -->
+            <UDPBindAddress></UDPBindAddress>
+            <!-- Comma-deliniated list of audio codecs, in order of preference, for stream ingestion -->
+            <PreferredCodecsAudio>opus,pcmu,pcma</PreferredCodecsAudio>
+            <!-- Comma-deliniated list of video codecs, in order of preference, for stream ingestion -->
+            <PreferredCodecsVideo>vp8,h264</PreferredCodecsVideo>
+            <!-- Enable WebRTC debug logging -->
+            <DebugLog>false</DebugLog>
+            <!-- Properties for WebRTC -->
+            <Properties>
+            </Properties>
+        </WebRTC>
 		<MediaCaster>
 			<RTP>
 				<RTSP>

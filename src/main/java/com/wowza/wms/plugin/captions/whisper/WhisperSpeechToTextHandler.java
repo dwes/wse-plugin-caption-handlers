@@ -52,6 +52,8 @@ public class WhisperSpeechToTextHandler implements SpeechHandler
     private static final Class<WhisperSpeechToTextHandler> CLASS = WhisperSpeechToTextHandler.class;
     private static final String CLASS_NAME = CLASS.getSimpleName();
 
+    public static final String PROP_WHISPER_SOCKET_PORT = "whisperSocketHost";
+    public static final String PROP_WHISPER_SOCKET_HOST = "whisperSocketHost";
     public static final String PROP_WHISPER_MODEL = "whisperModel";
     public static final String PROP_WHISPER_USE_VAD = "whisperUseVad";
     public static final String PROP_WHISPER_LANGUAGE = "whisperLanguage";
@@ -119,8 +121,8 @@ public class WhisperSpeechToTextHandler implements SpeechHandler
                         s -> s,
                         (existing, replacement) -> existing));
 
-        this.wsHost = props.getPropertyStr("whisperSocketHost", "localhost");
-        this.wsPort = props.getPropertyInt("whisperSocketPort", 9090);
+        this.wsHost = props.getPropertyStr(PROP_WHISPER_SOCKET_HOST, "localhost");
+        this.wsPort = props.getPropertyInt(PROP_WHISPER_SOCKET_PORT, 9090);
         this.configuredLanguage = props.getPropertyStr(PROP_WHISPER_LANGUAGE, "");
         this.model = props.getPropertyStr(PROP_WHISPER_MODEL, DEFAULT_MODEL);
         this.useVad = props.getPropertyBoolean(PROP_WHISPER_USE_VAD, DEFAULT_USE_VAD);
@@ -310,7 +312,7 @@ public class WhisperSpeechToTextHandler implements SpeechHandler
         {
             WhisperResponse response = objectMapper.readValue(text, WhisperResponse.class);
             logger.info(CLASS_NAME + ".handleServerMessage[" + uid + "]: " + response);
-            
+
 
             if (response.getUid() != null && !uid.equals(response.getUid()))
             {
